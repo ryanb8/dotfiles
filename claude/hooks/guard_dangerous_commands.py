@@ -18,6 +18,18 @@ import sys
 
 MODAL_DEV_ENV = "dev-ryan"
 
+# Global options can sit between `git` and its subcommand (`git -C repo reset --hard`), so every git
+# rule matches through them. Values may be quoted (`-c "user.name=A B"`).
+_GIT_VALUE = r"""(?:"[^"]*"|'[^']*'|\S+)"""
+GIT = (
+    r"\bgit(?:\s+(?:"
+    rf"-[Cc]\s+{_GIT_VALUE}"
+    rf"|--(?:git-dir|work-tree|namespace|config-env)(?:=|\s+){_GIT_VALUE}"
+    r"|--[\w-]+(?:=\S+)?"
+    r"|-[pP]"
+    r"))*\s+"
+)
+
 # Checked against each command in a chain separately, so a flag in one command can't
 # implicate its neighbour (e.g. `git push && grep -f x`).
 SEGMENT_RULES = [
@@ -35,25 +47,29 @@ SEGMENT_RULES = [
     (r"(?i)\bdrop\s+(table|database)\b", "drops a database or table"),
     (r"\bfd\b.*\s(-x|-X|--exec|--exec-batch)(?=\s|=|$)", "runs a command on every file fd finds"),
     (r"\brg\b.*\s--pre(?=\s|=|$)", "runs a preprocessor command through rg --pre"),
-    (r"\bgit\s+push\b.*\s(--force-with-lease|--force|-f|--delete|-d)(?=\s|=|$)", "force-pushes or deletes a remote branch"),
+    (GIT + r"push\b.*\s(--force-with-lease|--force|-f|--delete|-d)(?=\s|=|$)", "force-pushes or deletes a remote branch"),
     # `+branch` force-pushes and `:branch` deletes, with no flag in sight.
-    (r"\bgit\s+push\b.*\s[+:]\S", "force-pushes or deletes a remote branch via refspec"),
-    (r"\bgit\s+reset\b.*\s--hard\b", "discards uncommitted work with reset --hard"),
-    (r"\bgit\s+clean\b", "deletes untracked files with git clean"),
-    (r"\bgit\s+branch\b.*\s-D\b", "force-deletes a branch"),
-    (r"\bgit\s+stash\s+(drop|clear)\b", "deletes stashed work"),
-    (r"\bgit\s+checkout\b.*\s(-f|--force)(?=\s|$)", "discards uncommitted changes with checkout --force"),
-    (r"\bgit\s+switch\b.*\s(-f|--force|--discard-changes)(?=\s|$)", "discards uncommitted changes with switch"),
+    (GIT + r"push\b.*\s[+:]\S", "force-pushes or deletes a remote branch via refspec"),
+    (GIT + r"reset\b.*\s--hard\b", "discards uncommitted work with reset --hard"),
+    (GIT + r"clean\b", "deletes untracked files with git clean"),
+    (GIT + r"branch\b.*\s-D\b", "force-deletes a branch"),
+    (GIT + r"stash\s+(drop|clear)\b", "deletes stashed work"),
+    (GIT + r"checkout\b.*\s(-f|--force)(?=\s|$)", "discards uncommitted changes with checkout --force"),
+    (GIT + r"switch\b.*\s(-f|--force|--discard-changes)(?=\s|$)", "discards uncommitted changes with switch"),
+    (GIT + r"worktree\s+remove\b.*\s(-f|--force)(?=\s|$)", "deletes a worktree's uncommitted work with worktree remove --force"),
+    # `git rm` refuses to drop local modifications unless forced; short flags combine (`-rf`).
+    (GIT + r"rm\b.*\s(-[a-z]*f[a-z]*|--force)(?=\s|$)", "discards uncommitted changes with git rm --force"),
     # The reflog is what makes rewritten branches recoverable, so destroying it is never routine.
-    (r"\bgit\s+reflog\s+(expire|delete)\b", "destroys reflog entries"),
-    (r"\bgit\s+gc\b.*\s--prune\b", "prunes unreachable commits with gc --prune"),
+    (GIT + r"reflog\s+(expire|delete)\b", "destroys reflog entries"),
+    (GIT + r"gc\b.*\s--prune\b", "prunes unreachable commits with gc --prune"),
+    (GIT + r"update-ref\b.*\s-d(?=\s|$)", "deletes a ref and its reflog with update-ref -d"),
 ]
 
-# Plain `rm` already prompts via the settings ask rule; this catches it inside wrappers, chains,
-# heredocs, and `xargs rm`. `git rm` is recoverable and `modal volume rm` is governed by the Modal
-# environment rule, so both are excluded. Checked after SEGMENT_RULES so `aws s3 rm` reports the
-# more useful reason.
-RM = re.compile(r"(?<![\w./-])(?<!git )(?<!volume )rm(?=\s|$)")
+# The only deterministic gate on rm: no settings rule backs it up. Catches it inside wrappers, chains,
+# heredocs, `xargs rm`, and with a path prefix (`/bin/rm`). Bare `git rm` is recoverable and
+# `modal volume rm` is governed by the Modal environment rule, so both are excluded. Checked after
+# SEGMENT_RULES so `aws s3 rm` reports the more useful reason.
+RM = re.compile(r"(?<![\w./-])(?<!git )(?<!volume )(?:[\w.~/-]*/)?rm(?=\s|$)")
 RM_FLAG = re.compile(r"^(-[rRfdv]+|--(recursive|force|dir|verbose))$")
 # Claude Code's per-session scratch space lives at <root>/<project>/<session>/; /tmp is a symlink to
 # /private/tmp, so realpath folds both spellings together.
@@ -67,11 +83,12 @@ MODAL_CLI = re.compile(
 MODAL_ENV_VALUE = re.compile(r"(?:(?<!\S)(?:-e|--env)(?:\s+|=)|\bMODAL_ENVIRONMENT=)([^\s'\";&|]+)")
 # Modal SDK calls in inline Python name their environment as a keyword argument.
 MODAL_SDK_ENV_VALUE = re.compile(r"\benvironment_name\s*=\s*[\"']([^\"']+)[\"']")
-GIT_RESTORE = re.compile(r"\bgit\s+restore\b")
+GIT_RESTORE = re.compile(GIT + r"restore\b")
 
-GIT_CHECKOUT_DISCARDS = re.compile(r"\bgit\s+checkout\b.*\s(--|\.)(?=\s|$)")
+GIT_CHECKOUT_DISCARDS = re.compile(GIT + r"checkout\b.*\s(--|\.)(?=\s|$)")
 # `git checkout <ref> -- <paths>` is the one checkout form that may pass: it discards something only
 # when one of its paths has uncommitted, untracked, or ignored content, which `git status` can tell.
+# Deliberately anchored on a bare `git checkout`: global options like `-C` change where it runs.
 GIT_CHECKOUT_REF_PATHS = re.compile(r"^\s*git\s+checkout\s+([\w./@][\w./@^~-]*)\s+--\s+(\S.*?)\s*$")
 # A path is only checkable if the shell passes it to git untouched: no expansion, quoting, or
 # redirection. Allowlisted because every denylist so far has missed some shell syntax.
