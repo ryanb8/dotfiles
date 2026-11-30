@@ -30,7 +30,6 @@
       "Bash(modal environment:*)"
     ],
     "ask": [
-      "Bash(rm:*)",
       "Bash(aws:*)",
       "Bash(psql:*)",
       "Bash(mysql:*)",
@@ -45,6 +44,7 @@
       "Bash(pip install:*)"
     ]
   },
+  "model": "opus[1m]",
   "hooks": {
     "PostToolUse": [
       {
@@ -99,6 +99,5 @@
       "effortLevel": "high"
     }
   },
-  "model": "opus",
   "idleCompaction": false
 }

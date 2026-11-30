@@ -2,11 +2,18 @@
 """Table test for guard_dangerous_commands.py. Run: /usr/bin/python3 test_guard_dangerous_commands.py"""
 
 import json
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HOOK = Path(__file__).with_name("guard_dangerous_commands.py")
+
+# These tests only ever ask the hook for a decision; no command below is ever executed.
+UID = os.getuid()
+SCRATCH_ROOT = f"/private/tmp/claude-{UID}"
+SCRATCH = f"{SCRATCH_ROOT}/proj/session/scratchpad"
 
 SHOULD_ASK = [
     "terraform apply -auto-approve",
@@ -26,6 +33,8 @@ SHOULD_ASK = [
     "git branch -D feat",
     "git checkout -- scripts/x.py",
     "git checkout .",
+    # No cwd in the payload, so the guard can't check what the checkout would discard.
+    "git checkout main -- scripts/x.py",
     "git restore scripts/x.py",
     "git restore --staged --worktree scripts/x.py",
     "git stash drop",
@@ -60,6 +69,34 @@ SHOULD_ASK = [
     # git refspec force-push / delete
     "git push origin +feat",
     "git push origin :feat",
+    # git commands that discard work or the reflog
+    "git checkout -f main",
+    "git checkout --force main",
+    "git switch -f main",
+    "git switch --discard-changes main",
+    "git reflog expire --expire=now --all",
+    "git reflog delete HEAD@{1}",
+    "git gc --prune=now",
+    # rm that isn't provably confined to a session's scratch space
+    f"rm -rf {SCRATCH_ROOT}",
+    f"rm -rf {SCRATCH_ROOT}/proj",
+    f"rm -rf {SCRATCH_ROOT}/proj/session",
+    f"rm -rf {SCRATCH_ROOT}0/proj/session/scratchpad/x",
+    f"rm -rf {SCRATCH}/../../../../../../Users/someone/x",
+    f"rm -rf {SCRATCH}/x/",
+    f"rm -rf {SCRATCH}/*/x",
+    f"rm -rf {SCRATCH}/$(whoami)",
+    f"rm -rf {SCRATCH}/x 2>/dev/null",
+    f"rm -rf {SCRATCH}/x /Users/someone/x",
+    f"rm -rf {SCRATCH}/x & rm -rf /etc",
+    f"sudo rm -rf {SCRATCH}/x",
+    f"rm -i {SCRATCH}/x",
+    "rm -rf $D/x",
+    f"D={SCRATCH} && rm -rf $D/x",
+    "D=$HOME && rm -rf $D",
+    "rm -rf ~/x",
+    "rm -rf /tmp/other/x",
+    "rm -rf relative/x",
 ]
 
 SHOULD_PASS = [
@@ -91,18 +128,150 @@ SHOULD_PASS = [
     "gh release list",
     "git push origin HEAD:feat",
     "python3 - <<'EOF'\nimport modal\nv = modal.Volume.from_name('vol', environment_name='dev-ryan')\nEOF",
+    "git switch main",
+    "git gc",
+    "git gc --no-prune",
+    "git reflog show",
+    # rm confined to a session's scratch space
+    f"rm -rf {SCRATCH}/out",
+    f"rm -rf {SCRATCH}",
+    f"rm {SCRATCH}/out/*.png",
+    f"rm -r -f -- {SCRATCH}/out",
+    f'rm -rf "{SCRATCH}/out"',
+    f"rm -rf /tmp/claude-{UID}/proj/session/scratchpad/out",
+    f"echo a && rm -rf {SCRATCH}/out && echo b",
+]
+
+# `git checkout <ref> -- <paths>` in a repo, checked against its state: (setup, command, should ask).
+# Each case starts from a repo whose `main` commits clean.py, other.py, pkg/inner.py, and a .gitignore
+# ignoring secret.env and build/; its `feature` branch also commits new.py and force-adds secret.env.
+CHECKOUT_IN_REPO = [
+    ("", "git checkout feature -- clean.py", False),
+    ("", "git checkout feature -- clean.py other.py pkg/", False),
+    ("", "git checkout feature -- new.py", False),
+    ("", "git checkout feature -- clean.py && git status", False),
+    ("echo edited > clean.py", "git checkout feature -- clean.py", True),
+    ("echo edited > clean.py", "git checkout feature -- other.py clean.py", True),
+    ("echo edited > clean.py && git add clean.py", "git checkout feature -- clean.py", True),
+    ("echo edited > pkg/inner.py", "git checkout feature -- pkg/", True),
+    ("echo untracked > new.py", "git checkout feature -- new.py", True),
+    ("mkdir -p fresh && echo untracked > fresh/a.py", "git checkout feature -- fresh/", True),
+    ("", "git checkout feature -- .", False),
+    ("", 'git commit --allow-empty -qm "split" && git checkout feature -- clean.py', False),
+    # Ignored files are overwritten too; ignored build artifacts under a directory ask as a result.
+    ("echo local > secret.env", "git checkout feature -- secret.env", True),
+    ("mkdir -p build && echo artifact > build/a.o", "git checkout feature -- build/", True),
+    # Redirects aren't paths git sees, so the shell can write anywhere with them.
+    ("mkdir -p build && echo local > build/out", "git checkout feature -- clean.py >build/out", True),
+    ("", "git checkout feature -- clean.py >~/x", True),
+    ("", "git checkout feature -- clean.py 2>&1", True),
+    # Anything that moves where the checkout runs, or which repo git targets.
+    ("echo edited > pkg/inner.py", "(cd pkg && git checkout feature -- inner.py)", True),
+    ("echo edited > pkg/inner.py", "(cd pkg; git checkout feature -- inner.py)", True),
+    ("", "export GIT_WORK_TREE=pkg; git checkout feature -- inner.py", True),
+    ("", "GIT_DIR=other git checkout feature -- clean.py", True),
+    # Forms whose effect can't be checked from the command text.
+    ("", "git checkout -- clean.py", True),
+    ("", "git checkout feature -- *.py", True),
+    ("", "git checkout feature -- $FILES", True),
+    ("", "git checkout $REF -- clean.py", True),
+    ("", "git checkout feature -- 'clean.py'", True),
+    ("", "cd pkg && git checkout feature -- inner.py", True),
 ]
 
 
-def asks(command):
-    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
-    out = subprocess.run([str(HOOK)], input=payload, capture_output=True, text=True, check=True).stdout
+def asks(command, cwd=None):
+    payload = {"tool_name": "Bash", "tool_input": {"command": command}}
+    if cwd is not None:
+        payload["cwd"] = str(cwd)
+    out = subprocess.run([str(HOOK)], input=json.dumps(payload), capture_output=True, text=True, check=True).stdout
     return bool(out.strip())
+
+
+def make_repo(root):
+    def sh(script):
+        subprocess.run(["sh", "-c", script], cwd=root, check=True, capture_output=True)
+
+    sh(
+        "git init -q -b main && git config user.email t@t && git config user.name t"
+        " && mkdir pkg && echo a > clean.py && echo b > other.py && echo c > pkg/inner.py"
+        " && printf 'secret.env\\nbuild/\\n' > .gitignore"
+        " && git add . && git commit -qm base"
+        " && git checkout -qb feature && echo n > new.py && echo a2 > clean.py"
+        " && echo committed > secret.env && git add -f secret.env && git add . && git commit -qm feature"
+        " && git checkout -q main"
+    )
+    return sh
+
+
+def scratch_symlink_failures():
+    """A symlink inside scratch space must not carry a delete outside it."""
+    failures = []
+    os.makedirs(SCRATCH_ROOT, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=SCRATCH_ROOT) as project, tempfile.TemporaryDirectory() as outside:
+        scratch = Path(project, "session", "scratchpad")
+        scratch.mkdir(parents=True)
+        Path(scratch, "escape").symlink_to(outside)
+        cases = [
+            (f"rm -rf {scratch}/escape/sub", True),
+            # `rm -r` on the link itself only unlinks it.
+            (f"rm -rf {scratch}/escape", False),
+        ]
+        for command, should_ask in cases:
+            if asks(command) != should_ask:
+                failures.append(("expected ask" if should_ask else "expected pass", f"[symlink] {command}"))
+    return failures, 2
+
+
+def checkout_failures():
+    failures = []
+    for setup, command, should_ask in CHECKOUT_IN_REPO:
+        with tempfile.TemporaryDirectory() as root:
+            sh = make_repo(root)
+            if setup:
+                sh(setup)
+            if asks(command, root) != should_ask:
+                failures.append(("expected ask" if should_ask else "expected pass", f"[{setup}] {command}"))
+    with tempfile.TemporaryDirectory() as not_a_repo:
+        if not asks("git checkout feature -- clean.py", not_a_repo):
+            failures.append(("expected ask", "[outside a repo] git checkout feature -- clean.py"))
+    return failures
 
 
 failures = [("expected ask", c) for c in SHOULD_ASK if not asks(c)]
 failures += [("expected pass", c) for c in SHOULD_PASS if asks(c)]
+# Runs the real main() with the checker replaced by one that raises, simulating a bug in the guard.
+CRASH_RUNNER = (
+    "import sys; sys.path.insert(0, sys.argv[1]); import guard_dangerous_commands as guard\n"
+    "def broken(*args): raise RuntimeError('simulated guard bug')\n"
+    "guard.reason_for = broken; guard.main()"
+)
+
+
+def crash_failures():
+    """When the guard errors, rm must still ask and anything else must pass."""
+    cases = [("rm -rf outputs/run_12", True), ("echo a && rm -rf out", True), ("ls -la", False)]
+    failures = []
+    for command, should_ask in cases:
+        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+        out = subprocess.run(
+            [sys.executable, "-c", CRASH_RUNNER, str(HOOK.parent)],
+            input=payload,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        if bool(out.strip()) != should_ask:
+            failures.append(("expected ask" if should_ask else "expected pass", f"[guard error] {command}"))
+    return failures, len(cases)
+
+
+failures += checkout_failures()
+symlink_failures, symlink_total = scratch_symlink_failures()
+crash_case_failures, crash_total = crash_failures()
+failures += symlink_failures + crash_case_failures
+total = len(SHOULD_ASK) + len(SHOULD_PASS) + len(CHECKOUT_IN_REPO) + 1 + symlink_total + crash_total
 for kind, command in failures:
     print(f"FAIL ({kind}): {command!r}")
-print(f"{len(SHOULD_ASK) + len(SHOULD_PASS) - len(failures)}/{len(SHOULD_ASK) + len(SHOULD_PASS)} passed")
+print(f"{total - len(failures)}/{total} passed")
 sys.exit(1 if failures else 0)

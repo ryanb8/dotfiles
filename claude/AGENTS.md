@@ -39,6 +39,7 @@ I own things deeply. I don't want to do things because "that's how they've alway
   - This limits the risk of deleting things that shouldn't be deleted.
 - Shell and inline Python are fine for running things; commands, and short scripts that generate outputs (plots, CSVs, images). Anything remotely complex becomes a throwaway script file in the repo first, so it's reviewable before it runs.
 - When comparing approaches, show code samples in chat; edit files once one is chosen.
+- When deleting from your session scratchpad, write the literal absolute path in `rm`: no shell variables, no trailing slash. A guard hook lets those through without prompting me; anything else prompts.
 - Done means verified. Say how you verified it (ran it, tested it, looked at the output) and what you didn't verify or are unable to verify. 
   - Acknowledge that we have different skill sets; I judge visual quality far better than you (e.g. whether a rendered frame or video looks right, especially in motion); you synthesize broad information faster. Name the checks only I can do.
 

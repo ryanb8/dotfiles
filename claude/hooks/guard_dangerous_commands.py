@@ -6,11 +6,14 @@ that prefix-based permission rules miss. That catches honest mistakes, not delib
 obfuscation. Credential scoping is the real backstop.
 
 Pinned to the system python3 (3.9) so it runs the same regardless of which venv is active.
-Any error exits 0 without a decision: a broken guard must not block every Bash call.
+An error exits 0 without a decision, so a broken guard can't block every Bash call. The exception is
+a command mentioning rm, which still asks: the guard is the only deterministic gate on rm.
 """
 
 import json
+import os
 import re
+import subprocess
 import sys
 
 MODAL_DEV_ENV = "dev-ryan"
@@ -25,10 +28,6 @@ SEGMENT_RULES = [
     (r"\baws\s+\S+\s+(delete|terminate|remove|deregister)-", "deletes or terminates AWS resources"),
     (r"\bgh\s+\S+\s+delete\b", "deletes a GitHub resource"),
     (r"\bgh\s+secret\b", "touches GitHub secrets"),
-    # Plain `rm` already prompts via the settings ask rule; this catches it inside wrappers,
-    # chains, heredocs, and `xargs rm`. `git rm` is recoverable and `modal volume rm` is
-    # governed by the Modal environment rule, so both are excluded.
-    (r"(?<![\w./-])(?<!git )(?<!volume )rm(?=\s|$)", "deletes files with rm"),
     (r"\bfind\b.*\s-delete\b", "deletes files with find -delete"),
     (r"\bshutil\.rmtree\(|\bos\.(remove|unlink|rmdir)\(|\.unlink\(", "deletes files from inline Python"),
     (r"\bmodal\s+secret\b", "touches Modal secrets"),
@@ -42,9 +41,25 @@ SEGMENT_RULES = [
     (r"\bgit\s+reset\b.*\s--hard\b", "discards uncommitted work with reset --hard"),
     (r"\bgit\s+clean\b", "deletes untracked files with git clean"),
     (r"\bgit\s+branch\b.*\s-D\b", "force-deletes a branch"),
-    (r"\bgit\s+checkout\b.*\s(--|\.)(?=\s|$)", "discards uncommitted changes with checkout"),
     (r"\bgit\s+stash\s+(drop|clear)\b", "deletes stashed work"),
+    (r"\bgit\s+checkout\b.*\s(-f|--force)(?=\s|$)", "discards uncommitted changes with checkout --force"),
+    (r"\bgit\s+switch\b.*\s(-f|--force|--discard-changes)(?=\s|$)", "discards uncommitted changes with switch"),
+    # The reflog is what makes rewritten branches recoverable, so destroying it is never routine.
+    (r"\bgit\s+reflog\s+(expire|delete)\b", "destroys reflog entries"),
+    (r"\bgit\s+gc\b.*\s--prune\b", "prunes unreachable commits with gc --prune"),
 ]
+
+# Plain `rm` already prompts via the settings ask rule; this catches it inside wrappers, chains,
+# heredocs, and `xargs rm`. `git rm` is recoverable and `modal volume rm` is governed by the Modal
+# environment rule, so both are excluded. Checked after SEGMENT_RULES so `aws s3 rm` reports the
+# more useful reason.
+RM = re.compile(r"(?<![\w./-])(?<!git )(?<!volume )rm(?=\s|$)")
+RM_FLAG = re.compile(r"^(-[rRfdv]+|--(recursive|force|dir|verbose))$")
+# Claude Code's per-session scratch space lives at <root>/<project>/<session>/; /tmp is a symlink to
+# /private/tmp, so realpath folds both spellings together.
+SCRATCH_ROOT = os.path.realpath(f"/private/tmp/claude-{os.getuid()}")
+LITERAL_DIR = re.compile(r"^/[\w./+@:-]*$")
+LITERAL_NAME = re.compile(r"^[\w.+@:*?-]+$")
 
 MODAL_CLI = re.compile(
     r"\bmodal\s+(run|deploy|serve|shell|launch|volume|app|container|nfs|dict|queue)\b"
@@ -53,6 +68,17 @@ MODAL_ENV_VALUE = re.compile(r"(?:(?<!\S)(?:-e|--env)(?:\s+|=)|\bMODAL_ENVIRONME
 # Modal SDK calls in inline Python name their environment as a keyword argument.
 MODAL_SDK_ENV_VALUE = re.compile(r"\benvironment_name\s*=\s*[\"']([^\"']+)[\"']")
 GIT_RESTORE = re.compile(r"\bgit\s+restore\b")
+
+GIT_CHECKOUT_DISCARDS = re.compile(r"\bgit\s+checkout\b.*\s(--|\.)(?=\s|$)")
+# `git checkout <ref> -- <paths>` is the one checkout form that may pass: it discards something only
+# when one of its paths has uncommitted, untracked, or ignored content, which `git status` can tell.
+GIT_CHECKOUT_REF_PATHS = re.compile(r"^\s*git\s+checkout\s+([\w./@][\w./@^~-]*)\s+--\s+(\S.*?)\s*$")
+# A path is only checkable if the shell passes it to git untouched: no expansion, quoting, or
+# redirection. Allowlisted because every denylist so far has missed some shell syntax.
+CHECKABLE_PATH = re.compile(r"^(?!-)[\w./+@:-]+$")
+# `git status` runs in the hook's cwd, which is where the command starts. Anything that moves where a
+# later segment runs, or which repo git targets, makes that the wrong place to check.
+CHANGES_CONTEXT = re.compile(r"[()`]|(?<![\w./-])(cd|pushd|popd|export)(?=\s|$)|\bGIT_\w+=")
 
 SEGMENT_SPLIT = re.compile(r"&&|\|\||[;|\n]")
 
@@ -81,23 +107,101 @@ def git_restore_reason(segment):
     return None if staged_only else "discards uncommitted changes with git restore"
 
 
-def reason_for(command):
-    for segment in SEGMENT_SPLIT.split(command):
+def git_checkout_reason(segment, cwd):
+    """Asks unless the checkout provably discards nothing; any doubt asks."""
+    if not GIT_CHECKOUT_DISCARDS.search(segment):
+        return None
+    if cwd and checkout_discards_nothing(segment, cwd):
+        return None
+    return "discards uncommitted changes with checkout"
+
+
+def checkout_discards_nothing(segment, cwd):
+    match = GIT_CHECKOUT_REF_PATHS.match(segment)
+    if not match:
+        return False
+    paths = match.group(2).split()
+    if not all(CHECKABLE_PATH.match(path) for path in paths):
+        return False
+    try:
+        status = subprocess.run(
+            # --ignored: checkout overwrites ignored files too. --no-optional-locks: don't contend for
+            # index.lock with the agent's own git commands.
+            ["git", "--no-optional-locks", "status", "--porcelain", "--ignored", "--untracked-files=all", "--", *paths],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return False
+    return status.returncode == 0 and status.stdout == ""
+
+
+def rm_reason(segment):
+    if not RM.search(segment) or removes_only_scratch(segment):
+        return None
+    return "deletes files with rm"
+
+
+def removes_only_scratch(segment):
+    """A bare `rm` whose every target is a literal path inside a session's scratch space."""
+    tokens = segment.split()
+    if not tokens or tokens[0] != "rm":
+        return False
+    targets, flags_done = [], False
+    for token in tokens[1:]:
+        if not flags_done and token == "--":
+            flags_done = True
+        elif not flags_done and token.startswith("-"):
+            if not RM_FLAG.match(token):
+                return False
+        else:
+            targets.append(token)
+    return bool(targets) and all(is_scratch_target(target) for target in targets)
+
+
+def is_scratch_target(token):
+    path = token[1:-1] if len(token) > 1 and token[0] == token[-1] and token[0] in "'\"" else token
+    parent, name = os.path.split(path)
+    # Globs only in the last component, where every match shares the checked parent. No trailing
+    # slash: `rm -r link/` follows a symlink that `rm -r link` would only unlink.
+    if not (LITERAL_DIR.match(parent) and LITERAL_NAME.match(name)) or ".." in path.split("/"):
+        return False
+    # realpath on the parent catches a symlinked directory anywhere along the path.
+    rel = os.path.relpath(os.path.realpath(parent), SCRATCH_ROOT)
+    # At least <project>/<session> deep, so one delete can't sweep every session's scratch space.
+    return not rel.startswith("..") and len(rel.split(os.sep)) >= 2
+
+
+def reason_for(command, cwd=None):
+    segments = SEGMENT_SPLIT.split(command)
+    if CHANGES_CONTEXT.search(command):
+        cwd = None
+    for segment in segments:
         for pattern, reason in SEGMENT_RULES:
             if re.search(pattern, segment):
                 return reason
-        reason = modal_reason(segment) or git_restore_reason(segment)
+        reason = (
+            rm_reason(segment)
+            or modal_reason(segment)
+            or git_restore_reason(segment)
+            or git_checkout_reason(segment, cwd)
+        )
         if reason:
             return reason
     return None
 
 
 def main():
+    command = ""
     try:
-        command = json.load(sys.stdin).get("tool_input", {}).get("command", "")
-        reason = reason_for(command)
+        payload = json.load(sys.stdin)
+        command = payload.get("tool_input", {}).get("command", "")
+        reason = reason_for(command, payload.get("cwd"))
     except Exception:
-        return
+        # No settings rule backs up the rm check, so a crash still asks on anything mentioning rm.
+        reason = "deletes files with rm (the guard errored while checking it)" if RM.search(str(command)) else None
     if reason:
         json.dump(
             {
