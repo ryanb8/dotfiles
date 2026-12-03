@@ -99,6 +99,17 @@ CHANGES_CONTEXT = re.compile(r"[()`]|(?<![\w./-])(cd|pushd|popd|export)(?=\s|$)|
 
 SEGMENT_SPLIT = re.compile(r"&&|\|\||[;|\n]")
 
+# `gh api` is allowed by a settings rule, so this is what gates its writes. It reads by default and
+# writes with a non-GET method, or with body fields and no method (gh then sends POST). GraphQL always
+# POSTs, so there only a mutation writes.
+GH_API = re.compile(r"\bgh\s+api\b")
+GH_API_METHOD = re.compile(r"(?:\s-[A-Za-z]*X\s*|\s--method(?:\s+|=))(\S*)")
+GH_API_BODY = re.compile(r"\s(?:-[A-Za-z]*[fF]\S*|--field|--raw-field|--input)(?=\s|=|$)")
+GH_API_GRAPHQL = re.compile(r"(?<!\S)graphql(?!\S)")
+# A query read from a file or stdin can't be inspected, so it counts as a possible mutation.
+GRAPHQL_MAY_MUTATE = re.compile(r"\bmutation\b|=@|--input\b")
+QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+
 
 def modal_reason(segment):
     """Modal commands must name dev-ryan explicitly; the default env isn't visible from here."""
@@ -191,6 +202,29 @@ def is_scratch_target(token):
     return not rel.startswith("..") and len(rel.split(os.sep)) >= 2
 
 
+def gh_api_reason(command):
+    for segment in unquoted_segments(command):
+        if not GH_API.search(segment):
+            continue
+        methods = {method.upper() for method in GH_API_METHOD.findall(segment)}
+        if methods - {"GET"}:
+            return "makes a write request with gh api"
+        if GH_API_GRAPHQL.search(segment):
+            # The query sits in a quoted field, blanked in the segment, so check the raw command.
+            if GRAPHQL_MAY_MUTATE.search(command):
+                return "may run a GraphQL mutation with gh api"
+        elif not methods and GH_API_BODY.search(segment):
+            return "makes a write request with gh api (body fields without -X GET send POST)"
+    return None
+
+
+def unquoted_segments(command):
+    """Segments with quoted text blanked, so a `|` inside `--jq '...'` doesn't split one command in
+    two. Each quoted string is also scanned as a command, to see inside `bash -c '...'`."""
+    for text in [command] + [quoted[1:-1] for quoted in QUOTED.findall(command)]:
+        yield from SEGMENT_SPLIT.split(QUOTED.sub("''", text))
+
+
 def reason_for(command, cwd=None):
     segments = SEGMENT_SPLIT.split(command)
     if CHANGES_CONTEXT.search(command):
@@ -207,7 +241,7 @@ def reason_for(command, cwd=None):
         )
         if reason:
             return reason
-    return None
+    return gh_api_reason(command)
 
 
 def main():

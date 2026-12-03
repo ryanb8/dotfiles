@@ -7,6 +7,24 @@
       "Bash(fd:*)",
       "Bash(gh pr view:*)",
       "Bash(gh pr diff:*)",
+      "Bash(gh pr list:*)",
+      "Bash(gh pr checks:*)",
+      "Bash(gh pr status:*)",
+      "Bash(gh issue view:*)",
+      "Bash(gh issue list:*)",
+      "Bash(gh issue status:*)",
+      "Bash(gh run view:*)",
+      "Bash(gh run list:*)",
+      "Bash(gh workflow view:*)",
+      "Bash(gh workflow list:*)",
+      "Bash(gh repo view:*)",
+      "Bash(gh release view:*)",
+      "Bash(gh release list:*)",
+      "Bash(gh label list:*)",
+      "Bash(gh search:*)",
+      "Bash(gh status:*)",
+      "Bash(gh auth status:*)",
+      "Bash(gh api:*)",
       "Read(./env.example)",
       "Read(./env.infra)"
     ],
@@ -38,7 +56,6 @@
       "Bash(git clean:*)",
       "Bash(git rebase:*)",
       "Bash(gh pr merge:*)",
-      "Bash(gh api:*)",
       "Bash(brew install:*)",
       "Bash(npm install -g:*)",
       "Bash(pip install:*)"
@@ -99,5 +116,6 @@
       "effortLevel": "high"
     }
   },
+  "cleanupPeriodDays": 365,
   "idleCompaction": false
 }
