@@ -204,6 +204,11 @@ compdef _git_wrapper git
 # Worktres are created under ~/src/<host>/<org>/worktrees/<repo>/<worktree-name>
 # They may not work correctly for repos cloned using standard git clone or worktrees in other locations.
 
+# The repo's main checkout, from anywhere in it or its worktrees; git lists it first.
+_gwt-primary-root() {
+    git worktree list --porcelain 2>/dev/null | awk '/^worktree / { print substr($0, 10); exit }'
+}
+
 # Create a new worktree for the current repo.
 gwt-new() {
     if [[ "$1" == "--help" || "$1" == "-h" ]]; then
@@ -245,9 +250,10 @@ gwt-new() {
         return 1
     fi
 
-    # Find the git repo root
+    # The primary checkout, not --show-toplevel: from inside a worktree that's the
+    # worktree's own path, which doesn't parse as ~/src/<host>/<org>/<repo>.
     local repo_root
-    repo_root=$(git rev-parse --show-toplevel 2>/dev/null)
+    repo_root=$(_gwt-primary-root)
 
     if [[ -z "$repo_root" ]]; then
         echo "Error: Not inside a git repository"
@@ -316,8 +322,7 @@ gwt-setup() {
         return 1
     fi
 
-    # git lists the main checkout first.
-    primary_root=$(git worktree list --porcelain | awk '/^worktree / { print substr($0, 10); exit }')
+    primary_root=$(_gwt-primary-root)
 
     local hook="$primary_root/.worktree-setup"
     if [[ -x "$hook" ]]; then
