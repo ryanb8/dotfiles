@@ -15,7 +15,11 @@
 #
 # - gwt-new
 #   Creates new worktrees in organized structure under
-#   ~/src/<host>/<org>/worktrees/<repo>/<worktree-name>
+#   ~/src/<host>/<org>/worktrees/<repo>/<worktree-name>, then runs gwt-setup.
+#
+# - gwt-setup
+#   Sets up the current worktree: runs the primary checkout's .worktree-setup
+#   hook if it has one, then allows the worktree's .envrc.
 #
 # - gwt-rm
 #   Removes a worktree by name. Supports --force.
@@ -35,6 +39,7 @@ _gwt-related-commands() {
     echo "Related commands:"
     echo "  gclone    Clone repos into organized ~/src/<host>/<org>/<repo> structure"
     echo "  gwt-new   Create a new worktree"
+    echo "  gwt-setup Set up the current worktree (env, deps)"
     echo "  gwt-rm    Remove a worktree"
     echo "  gwt-list  List worktrees for current repo"
     echo "  gwt-cd    Navigate to a worktree by name (alias: cdwt)"
@@ -202,9 +207,10 @@ compdef _git_wrapper git
 # Create a new worktree for the current repo.
 gwt-new() {
     if [[ "$1" == "--help" || "$1" == "-h" ]]; then
-        echo "Usage: gwt-new <worktree-name> [new-branch] [base-branch]"
+        echo "Usage: gwt-new <worktree-name> [new-branch] [base-branch] [--no-setup]"
         echo ""
-        echo "Creates a new worktree under ~/src/<host>/<org>/worktrees/<repo>/."
+        echo "Creates a new worktree under ~/src/<host>/<org>/worktrees/<repo>/,"
+        echo "then runs gwt-setup in it (skip with --no-setup)."
         echo ""
         echo "Defaults:"
         echo "  new-branch:  same as worktree-name"
@@ -214,16 +220,27 @@ gwt-new() {
         echo "  gwt-new my-feature                 # Worktree + branch 'my-feature' from current"
         echo "  gwt-new wt-dir my-branch           # Worktree 'wt-dir', branch 'my-branch'"
         echo "  gwt-new wt-dir my-branch main      # Explicitly base on 'main'"
+        echo "  gwt-new my-feature --no-setup      # Bare worktree, no setup"
         _gwt-related-commands
         return 0
     fi
 
-    local worktree_name="$1"
-    local branch_name="${2:-$worktree_name}"  # Default to worktree name
-    local base_branch="${3:-HEAD}"             # Default to current branch
+    local run_setup=true
+    local -a positional
+    for arg in "$@"; do
+        if [[ "$arg" == "--no-setup" ]]; then
+            run_setup=false
+        else
+            positional+=("$arg")
+        fi
+    done
+
+    local worktree_name="${positional[1]}"
+    local branch_name="${positional[2]:-$worktree_name}"  # Default to worktree name
+    local base_branch="${positional[3]:-HEAD}"             # Default to current branch
 
     if [[ -z "$worktree_name" ]]; then
-        echo "Usage: gwt-new <worktree-name> [new-branch] [base-branch]"
+        echo "Usage: gwt-new <worktree-name> [new-branch] [base-branch] [--no-setup]"
         echo "       gwt-new --help for more info"
         return 1
     fi
@@ -265,7 +282,55 @@ gwt-new() {
     # Create the worktree with new branch based on base branch
     echo "Creating worktree: $worktree_dir"
     echo "New branch: $branch_name (based on $base_branch)"
-    git worktree add -b "$branch_name" "$worktree_dir" "$base_branch" && cd "$worktree_dir"
+    git worktree add -b "$branch_name" "$worktree_dir" "$base_branch" || return 1
+
+    # Set up before entering: direnv's chpwd hook would otherwise load the .envrc
+    # while it's still blocked and its venv doesn't exist. `cd -q` skips chpwd hooks.
+    if [[ "$run_setup" == "true" ]]; then
+        (cd -q "$worktree_dir" && gwt-setup) || echo "Worktree created, but setup failed. Fix it, then rerun gwt-setup."
+    fi
+    cd "$worktree_dir"
+}
+
+# Set up the current worktree. Per-repo steps live in an executable .worktree-setup
+# in the primary checkout (ignored by the global gitignore), so no repo has to
+# commit it. The hook must be safe to rerun.
+gwt-setup() {
+    if [[ "$1" == "--help" || "$1" == "-h" ]]; then
+        echo "Usage: gwt-setup"
+        echo ""
+        echo "Sets up the current worktree:"
+        echo "  1. Runs <primary checkout>/.worktree-setup if it's executable, with"
+        echo "     PRIMARY_ROOT and WORKTREE_ROOT set."
+        echo "  2. Runs 'direnv allow' if the worktree has an .envrc."
+        echo "Safe to rerun. gwt-new runs it automatically."
+        _gwt-related-commands
+        return 0
+    fi
+
+    local worktree_root primary_root
+    worktree_root=$(git rev-parse --show-toplevel 2>/dev/null)
+
+    if [[ -z "$worktree_root" ]]; then
+        echo "Error: Not inside a git repository"
+        return 1
+    fi
+
+    # git lists the main checkout first.
+    primary_root=$(git worktree list --porcelain | awk '/^worktree / { print substr($0, 10); exit }')
+
+    local hook="$primary_root/.worktree-setup"
+    if [[ -x "$hook" ]]; then
+        echo "Running $hook"
+        PRIMARY_ROOT="$primary_root" WORKTREE_ROOT="$worktree_root" "$hook" || return 1
+    elif [[ -e "$hook" ]]; then
+        echo "Warning: $hook isn't executable; skipping it (chmod +x to enable)"
+    fi
+
+    # direnv approves each .envrc by path, so every new worktree starts blocked.
+    if [[ -f "$worktree_root/.envrc" ]] && command -v direnv >/dev/null; then
+        direnv allow "$worktree_root"
+    fi
 }
 
 # List worktrees for current repo
