@@ -73,6 +73,16 @@ When suggesting paths forward:
 - Lab notebooks and debugging docs are append-only: supersede with a note, never rewrite history, unless I say so.
 - Don't delete generated artifacts (notebooks, scripts, outputs) until I've reviewed them.
 
+## Git worktrees and shared paths
+
+I work in many git worktrees of one repo. Some gitignored paths in each worktree (`.env`, plans, `output/`, large datasets) are symlinks to the primary checkout's copy, listed in `<primary>/.worktree-shared` (the primary is the first entry of `git worktree list`).
+
+- A write through one of these lands in the primary and is visible from every worktree, where another session may be reading or writing the same file. Nothing under them belongs to this branch alone.
+- Spot them with `ls -la` (`->`) or by reading `.worktree-shared`.
+- Never replace a link with a real file or directory.
+- `gwt-setup` creates and repairs the links.
+- Removing a worktree only removes the links; the data stays in the primary.
+
 ## Production, cloud, and money
 
 All of the worst agent stories are an agent deleting a production database or running up a

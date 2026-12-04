@@ -310,6 +310,8 @@ gwt-setup() {
         echo "  1. Symlinks each path listed in <primary checkout>/.worktree-shared"
         echo "     (one per line, # comments) to the primary's copy, and ignores the"
         echo "     link through the repo's info/exclude. Existing files are left alone."
+        echo "     Linked directories are added to the worktree's"
+        echo "     .claude/settings.local.json additionalDirectories."
         echo "  2. Runs <primary checkout>/.worktree-setup if it's executable, with"
         echo "     PRIMARY_ROOT and WORKTREE_ROOT set."
         echo "  3. Runs 'direnv allow' if the worktree has an .envrc."
@@ -357,6 +359,7 @@ _gwt-link-shared() {
     mkdir -p "${exclude:h}"
 
     local p
+    local -a linked_dirs
     while IFS= read -r p || [[ -n "$p" ]]; do
         [[ -z "$p" || "$p" == \#* ]] && continue
         if [[ -e "$primary_root/$p" && ! -e "$worktree_root/$p" && ! -L "$worktree_root/$p" ]]; then
@@ -368,7 +371,34 @@ _gwt-link-shared() {
             [[ -s "$exclude" && -n "$(tail -c1 "$exclude")" ]] && echo >> "$exclude"
             echo "/$p" >> "$exclude"
         fi
+        [[ -L "$worktree_root/$p" && -d "$worktree_root/$p" ]] && linked_dirs+=("$primary_root/$p")
     done < "$list"
+
+    _gwt-allow-in-claude "$worktree_root" "${linked_dirs[@]}"
+}
+
+# Claude Code asks before writing outside the session's directory, and a write through
+# a shared link lands in the primary checkout. Listing the link targets as additional
+# directories in the worktree's own (globally ignored) settings makes them part of the
+# workspace. Adds entries only; everything else in the file is kept.
+_gwt-allow-in-claude() {
+    local worktree_root="$1"; shift
+    (( $# )) || return 0
+    if ! command -v jq >/dev/null; then
+        echo "Warning: jq not found; Claude Code will ask before writing to shared paths"
+        return 0
+    fi
+
+    local settings="$worktree_root/.claude/settings.local.json"
+    mkdir -p "${settings:h}"
+    [[ -s "$settings" ]] || echo '{}' > "$settings"
+
+    local updated
+    updated=$(jq --args '
+        (.permissions.additionalDirectories // []) as $have
+        | .permissions.additionalDirectories = $have + ($ARGS.positional - $have)
+    ' "$@" < "$settings") || { echo "Warning: couldn't update $settings; left unchanged"; return 0; }
+    print -r -- "$updated" > "$settings"
 }
 
 # List worktrees for current repo
