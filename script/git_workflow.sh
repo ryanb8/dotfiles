@@ -18,8 +18,9 @@
 #   ~/src/<host>/<org>/worktrees/<repo>/<worktree-name>, then runs gwt-setup.
 #
 # - gwt-setup
-#   Sets up the current worktree: runs the primary checkout's .worktree-setup
-#   hook if it has one, then allows the worktree's .envrc.
+#   Sets up the current worktree: links the paths the primary checkout lists in
+#   .worktree-shared, runs its .worktree-setup hook if it has one, then allows
+#   the worktree's .envrc.
 #
 # - gwt-rm
 #   Removes a worktree by name. Supports --force.
@@ -298,17 +299,20 @@ gwt-new() {
     cd "$worktree_dir"
 }
 
-# Set up the current worktree. Per-repo steps live in an executable .worktree-setup
-# in the primary checkout (ignored by the global gitignore), so no repo has to
-# commit it. The hook must be safe to rerun.
+# Set up the current worktree. Per-repo config lives in the primary checkout, ignored
+# by the global gitignore so no repo has to commit it: .worktree-shared lists paths
+# to share, and an executable .worktree-setup holds any other steps (safe to rerun).
 gwt-setup() {
     if [[ "$1" == "--help" || "$1" == "-h" ]]; then
         echo "Usage: gwt-setup"
         echo ""
         echo "Sets up the current worktree:"
-        echo "  1. Runs <primary checkout>/.worktree-setup if it's executable, with"
+        echo "  1. Symlinks each path listed in <primary checkout>/.worktree-shared"
+        echo "     (one per line, # comments) to the primary's copy, and ignores the"
+        echo "     link through the repo's info/exclude. Existing files are left alone."
+        echo "  2. Runs <primary checkout>/.worktree-setup if it's executable, with"
         echo "     PRIMARY_ROOT and WORKTREE_ROOT set."
-        echo "  2. Runs 'direnv allow' if the worktree has an .envrc."
+        echo "  3. Runs 'direnv allow' if the worktree has an .envrc."
         echo "Safe to rerun. gwt-new runs it automatically."
         _gwt-related-commands
         return 0
@@ -324,6 +328,9 @@ gwt-setup() {
 
     primary_root=$(_gwt-primary-root)
 
+    # Before the hook: its steps may read shared files such as .env.
+    _gwt-link-shared "$primary_root" "$worktree_root"
+
     local hook="$primary_root/.worktree-setup"
     if [[ -x "$hook" ]]; then
         echo "Running $hook"
@@ -336,6 +343,32 @@ gwt-setup() {
     if [[ -f "$worktree_root/.envrc" ]] && command -v direnv >/dev/null; then
         direnv allow "$worktree_root"
     fi
+}
+
+# Ignoring through info/exclude keeps the ignore personal: it lives in the shared .git
+# directory, covers every worktree, and is never committed.
+_gwt-link-shared() {
+    local primary_root="$1" worktree_root="$2"
+    local list="$primary_root/.worktree-shared"
+    [[ -f "$list" && "$primary_root" != "$worktree_root" ]] || return 0
+
+    local exclude
+    exclude="$(git -C "$worktree_root" rev-parse --path-format=absolute --git-common-dir)/info/exclude"
+    mkdir -p "${exclude:h}"
+
+    local p
+    while IFS= read -r p || [[ -n "$p" ]]; do
+        [[ -z "$p" || "$p" == \#* ]] && continue
+        if [[ -e "$primary_root/$p" && ! -e "$worktree_root/$p" && ! -L "$worktree_root/$p" ]]; then
+            mkdir -p "$worktree_root/${p:h}"
+            ln -s "$primary_root/$p" "$worktree_root/$p" && echo "Linked $p"
+        fi
+        # A leading slash anchors to the repo root; no trailing slash, so it matches a symlink.
+        if [[ -L "$worktree_root/$p" ]] && ! grep -qxF "/$p" "$exclude" 2>/dev/null; then
+            [[ -s "$exclude" && -n "$(tail -c1 "$exclude")" ]] && echo >> "$exclude"
+            echo "/$p" >> "$exclude"
+        fi
+    done < "$list"
 }
 
 # List worktrees for current repo
